@@ -1,0 +1,176 @@
+-- วางเป็น Script ใน ServerScriptService
+-- ต้องมีโมเดลชื่อ "Bot" (Rig ที่มี Humanoid และ HumanoidRootPart) อยู่ใน Workspace
+-- ฟาร์มออโต้: ใส่มอนสเตอร์ใน Folder "Mobs" และของที่ให้เก็บ (Part) ใน Folder "FarmItems"
+
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+
+local CONFIG = {
+	DetectRange = 60,    -- ระยะมองเห็นผู้เล่น
+	AttackRange = 5,     -- ระยะโจมตี
+	Damage = 10,
+	AttackCooldown = 1,
+	WanderRadius = 40,   -- รัศมีเดินสุ่มรอบจุดเกิด
+	WalkSpeed = 10,
+	RunSpeed = 16,
+	RespawnTime = 5,
+	AutoFarm = true,      -- เปิด/ปิดฟาร์มออโต้
+	FarmRange = 200,     -- ระยะค้นหาของและมอนสเตอร์
+	AttackPlayers = false, -- ให้บอทโจมตีผู้เล่นด้วยหรือไม่
+}
+
+local original = workspace:WaitForChild("Bot")
+original.Archivable = true
+local template = original:Clone()
+
+-- หาผู้เล่นที่ใกล้ที่สุดและยังมีชีวิต
+local function findTarget(position)
+	local best, bestDistance = nil, CONFIG.DetectRange
+	for _, player in Players:GetPlayers() do
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if humanoid and root and humanoid.Health > 0
+			and not character:FindFirstChildOfClass("ForceField") then
+			local distance = (root.Position - position).Magnitude
+			if distance < bestDistance then
+				best, bestDistance = character, distance
+			end
+		end
+	end
+	return best, bestDistance
+end
+
+-- หามอนสเตอร์หรือของที่ใกล้ที่สุด
+local function findFarmTarget(folderName, position)
+	local folder = workspace:FindFirstChild(folderName)
+	if not folder then
+		return nil
+	end
+
+	local best, bestPart, bestDistance = nil, nil, CONFIG.FarmRange
+	for _, item in folder:GetChildren() do
+		local part
+		if item:IsA("BasePart") then
+			part = item
+		elseif item:IsA("Model") then
+			local humanoid = item:FindFirstChildOfClass("Humanoid")
+			if humanoid and humanoid.Health > 0 then
+				part = item:FindFirstChild("HumanoidRootPart")
+			end
+		end
+		if part then
+			local distance = (part.Position - position).Magnitude
+			if distance < bestDistance then
+				best, bestPart, bestDistance = item, part, distance
+			end
+		end
+	end
+	return best, bestPart, bestDistance
+end
+
+-- เดินไปยังเป้าหมายโดยอ้อมสิ่งกีดขวาง
+local function stepTowards(humanoid, root, goal)
+	local path = PathfindingService:CreatePath({ AgentCanJump = true })
+	local ok = pcall(function()
+		path:ComputeAsync(root.Position, goal)
+	end)
+	if not ok or path.Status ~= Enum.PathStatus.Success then
+		humanoid:MoveTo(goal)
+		return
+	end
+
+	for index, waypoint in path:GetWaypoints() do
+		if index > 1 then
+			if waypoint.Action == Enum.PathWaypointAction.Jump then
+				humanoid.Jump = true
+			end
+			local offset = waypoint.Position - root.Position
+			if Vector3.new(offset.X, 0, offset.Z).Magnitude > 3 then
+				humanoid:MoveTo(waypoint.Position)
+				return
+			end
+		end
+	end
+	humanoid:MoveTo(goal)
+end
+
+local function runBot(bot)
+	local humanoid = bot:WaitForChild("Humanoid")
+	local root = bot:WaitForChild("HumanoidRootPart")
+	local home = root.Position
+	local wanderGoal, wanderUntil = nil, 0
+	local lastAttack = 0
+	local lastPosition, lastCheck = root.Position, os.clock()
+
+	root.Anchored = false
+	root:SetNetworkOwner(nil)
+
+	humanoid.Died:Connect(function()
+		task.wait(CONFIG.RespawnTime)
+		bot:Destroy()
+		local newBot = template:Clone()
+		newBot.Parent = workspace
+		task.spawn(runBot, newBot)
+	end)
+
+	while bot.Parent and humanoid.Health > 0 do
+		local target, distance
+		if CONFIG.AttackPlayers then
+			target, distance = findTarget(root.Position)
+		end
+		local mob, mobPart, mobDistance, item, itemPart, itemDistance
+		if CONFIG.AutoFarm then
+			mob, mobPart, mobDistance = findFarmTarget("Mobs", root.Position)
+			item, itemPart, itemDistance = findFarmTarget("FarmItems", root.Position)
+		end
+		if not target and mob then
+			target, distance = mob, mobDistance
+		end
+		local moving = true
+
+		if target then
+			humanoid.WalkSpeed = CONFIG.RunSpeed
+			if distance <= CONFIG.AttackRange then
+				moving = false
+				humanoid:MoveTo(root.Position)
+				if os.clock() - lastAttack >= CONFIG.AttackCooldown then
+					lastAttack = os.clock()
+					target:FindFirstChildOfClass("Humanoid"):TakeDamage(CONFIG.Damage)
+				end
+			else
+				stepTowards(humanoid, root, target.HumanoidRootPart.Position)
+			end
+		elseif item then
+			humanoid.WalkSpeed = CONFIG.RunSpeed
+			if itemDistance <= CONFIG.AttackRange then
+				item:Destroy()
+				bot:SetAttribute("Coins", (bot:GetAttribute("Coins") or 0) + 1)
+			else
+				stepTowards(humanoid, root, itemPart.Position)
+			end
+		else
+			humanoid.WalkSpeed = CONFIG.WalkSpeed
+			if not wanderGoal or os.clock() > wanderUntil
+				or (wanderGoal - root.Position).Magnitude < 5 then
+				local r = CONFIG.WanderRadius
+				wanderGoal = home + Vector3.new(math.random(-r, r), 0, math.random(-r, r))
+				wanderUntil = os.clock() + 8
+			end
+			stepTowards(humanoid, root, wanderGoal)
+		end
+
+		-- ถ้าติดอยู่กับที่ ให้กระโดดและเปลี่ยนจุดหมาย
+		if os.clock() - lastCheck >= 2 then
+			if moving and (root.Position - lastPosition).Magnitude < 1 then
+				humanoid.Jump = true
+				wanderGoal = nil
+			end
+			lastPosition, lastCheck = root.Position, os.clock()
+		end
+
+		task.wait(0.2)
+	end
+end
+
+runBot(original)
